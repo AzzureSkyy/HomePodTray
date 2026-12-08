@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Build output (binaries are published as GitHub Releases, not committed)
+build/pyinstaller/
+build/HomePodTray.ico
+dist/
+
+# Runtime data written when running from the source tree
+HomePodTray.json
+HomePodTray.log*
+HomePodTray.ico
+pyatv.conf
