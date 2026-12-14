@@ -6,6 +6,7 @@ import logging
 import os
 import subprocess
 import threading
+import time
 import webbrowser
 from logging.handlers import RotatingFileHandler
 from typing import Optional
@@ -88,7 +89,8 @@ def setup_logging() -> str:
         root.addHandler(handler)
     except OSError:
         root.addHandler(logging.NullHandler())
-    logging.getLogger("pyatv").setLevel(logging.INFO)
+    # pyatv/zeroconf log device addresses at INFO/DEBUG; keep the log free of them.
+    logging.getLogger("pyatv").setLevel(logging.WARNING)
     logging.getLogger("zeroconf").setLevel(logging.WARNING)
     return str(log_path)
 
@@ -103,11 +105,14 @@ class TrayApp:
         self.worker = AirPlayWorker(
             storage_path=str(data_dir() / "pyatv.conf"),
             on_state=self._on_state,
-            ask_pin=lambda prompt: dialogs.ask_text("Pair speaker", prompt),
+            ask_pin=lambda prompt: dialogs.ask_text("Pair HomePod", prompt),
+            ask_password=lambda prompt: dialogs.ask_text("AirPlay password", prompt, secret=True),
+            homepod_only=bool(self.config.get("homepod_only")),
         )
         self.audio_devices: list[LoopbackDevice] = []
         self.audio_device: Optional[LoopbackDevice] = None
         self.nearby: list[Speaker] = []
+        self._scanned_at = 0.0
         self._busy = False
         self._icons = {s: speaker_icon(s) for s in ("idle", "connecting", "streaming", "error")}
         self.icon = BrandedIcon(APP_NAME, self._icons["idle"], APP_NAME, menu=Menu(self._build_menu))
@@ -132,7 +137,8 @@ class TrayApp:
         if self.config.get("autoconnect") and self.config.active:
             self._run_bg(self._start_active)
         elif not self.config.speakers:
-            icon.notify("Click the icon, then 'Scan for speakers' to find your HomePod.", APP_NAME)
+            icon.notify("Looking for HomePods… click the icon to pick one.", APP_NAME)
+        self._run_bg(self._scan, True)
 
     def quit(self) -> None:
         _LOGGER.info("Quitting")
@@ -174,6 +180,9 @@ class TrayApp:
         if state == State.ERROR and "retry in 2s" in detail:
             name = self.config.speakers.get(identifier, {}).get("name", identifier)
             self.icon.notify(detail, f"{name}")
+        elif state == State.ERROR and "retry in" not in detail:
+            name = self.config.speakers.get(identifier, {}).get("name", identifier)
+            self.icon.notify(detail[:255], f"{name}")
         self.icon.update_menu()
         self.panel.refresh()
 
@@ -194,7 +203,7 @@ class TrayApp:
                 return
             self.config.set_active(list(self.config.speakers))
             for identifier, info in self.config.speakers.items():
-                self.worker.start_session(identifier, info.get("address"), info["name"])
+                self.worker.start_session(identifier, info["name"])
         else:
             self.config.set_active([])
             self.worker.stop_all()
@@ -205,7 +214,7 @@ class TrayApp:
             return
         for identifier in self.config.active:
             info = self.config.speakers[identifier]
-            self.worker.start_session(identifier, info.get("address"), info["name"])
+            self.worker.start_session(identifier, info["name"])
 
     def _toggle_speaker(self, identifier: str) -> None:
         active = self.config.active
@@ -222,76 +231,66 @@ class TrayApp:
             if not self.audio_device:
                 dialogs.show_error(APP_NAME, "No audio output device found to capture.")
                 return
-            self._run_bg(self.worker.start_session, identifier, info.get("address"), info["name"])
+            self._run_bg(self.worker.start_session, identifier, info["name"])
 
     def _stop_all(self) -> None:
         self._run_bg(self.worker.stop_all)
 
-    def _scan(self) -> None:
+    def _scan(self, silent: bool = False) -> None:
+        """Discover HomePods via mDNS. silent=True for the automatic background scans."""
         if self._busy:
             return
         self._busy = True
+        self.icon.update_menu()
+        self.panel.refresh()
         try:
             self.nearby = self.worker.scan(timeout=5)
+            self._scanned_at = time.monotonic()
+            if silent:
+                return
             if not self.nearby:
                 dialogs.show_info(
                     APP_NAME,
-                    "No AirPlay speakers found.\n\nMake sure the HomePod is on the same "
-                    "Wi-Fi/LAN and that mDNS (UDP 5353) is not blocked by your firewall.",
+                    "No HomePods found.\n\nMake sure the HomePod is on the same Wi-Fi/LAN "
+                    "and that mDNS (UDP 5353) is not blocked by your firewall.",
                 )
             else:
-                self.icon.notify(
-                    "Found: " + ", ".join(s.name for s in self.nearby[:6]) + "\nOpen 'Nearby speakers' to save one.",
-                    APP_NAME,
-                )
+                new = [s for s in self.nearby if s.identifier not in self.config.speakers]
+                if new:
+                    self.icon.notify(
+                        "Found: " + ", ".join(s.name for s in new[:6]) + "\nClick the icon and press Connect.",
+                        APP_NAME,
+                    )
         finally:
             self._busy = False
 
-    def _save_nearby(self, speaker: Speaker) -> None:
-        self.config.save_speaker(speaker.identifier, speaker.name, speaker.address, speaker.model)
+    def _scan_if_stale(self, max_age: float = 30.0) -> None:
+        if not self._busy and time.monotonic() - self._scanned_at > max_age:
+            self._run_bg(self._scan, True)
+
+    def _connect_nearby(self, speaker: Speaker) -> None:
+        """One tap, like the iOS AirPlay sheet: remember the HomePod and start playing.
+
+        If the HomePod wants pairing it reads a 4-digit code aloud and the session
+        asks for it; a password prompt appears only if one is set in the Home app.
+        """
+        self.config.save_speaker(speaker.identifier, speaker.name, speaker.model)
         self.nearby = [s for s in self.nearby if s.identifier != speaker.identifier]
-        if speaker.needs_pairing:
-            if dialogs.ask_yes_no(
-                APP_NAME, f"{speaker.name} requires pairing before it can be used. Pair now?"
-            ):
-                self._run_bg(self._pair, speaker.identifier)
-        elif speaker.needs_password:
-            self._run_bg(self._set_password, speaker.identifier)
+        if speaker.identifier not in self.config.active:
+            self._toggle_speaker(speaker.identifier)
 
-    def _pair(self, identifier: str) -> None:
-        info = self.config.speakers.get(identifier, {})
-        ok, message = self.worker.pair(identifier, info.get("address"))
-        (dialogs.show_info if ok else dialogs.show_error)(f"Pair {info.get('name', '')}", message)
-
-    def _set_password(self, identifier: str) -> None:
-        info = self.config.speakers.get(identifier, {})
-        pw = dialogs.ask_text(
-            f"Password for {info.get('name', '')}",
-            "Enter the AirPlay password (leave empty to clear):",
-            secret=True,
-        )
-        if pw is None:
-            return
-        if self.worker.set_password(identifier, info.get("address"), pw):
-            dialogs.show_info(APP_NAME, "Password saved.")
-        else:
-            dialogs.show_error(APP_NAME, "Speaker not found on the network.")
+    def _repair(self, identifier: str) -> None:
+        name = self._speaker_name(identifier)
+        ok, message = self.worker.repair(identifier)
+        (dialogs.show_info if ok else dialogs.show_error)(f"Re-pair {name}", message)
+        if ok and identifier in self.config.active and self.audio_device:
+            self.worker.start_session(identifier, name)
 
     def _forget(self, identifier: str) -> None:
         name = self._speaker_name(identifier)
-        if dialogs.ask_yes_no(APP_NAME, f"Forget {name}?"):
-            self.worker.stop_session(identifier)
+        if dialogs.ask_yes_no(APP_NAME, f"Forget {name}?\n\nIts pairing credentials will be deleted."):
+            self.worker.forget(identifier)
             self.config.forget_speaker(identifier)
-
-    def _add_by_ip(self) -> None:
-        ip = dialogs.ask_text(APP_NAME, "Speaker IP address:")
-        if not ip:
-            return
-        found = self.worker.scan(timeout=3, hosts=[ip.strip()])
-        if not found:
-            dialogs.show_error(APP_NAME, f"No AirPlay speaker answered at {ip}.")
-            return
-        self.nearby = found
 
     # -- audio / volume ---------------------------------------------------
 
@@ -344,10 +343,10 @@ class TrayApp:
         yield Item("Open panel", lambda: self.panel.toggle(), default=True, visible=False)
         yield Item(status[:60], None, enabled=False)
         yield Menu.SEPARATOR
-        yield Item("Saved speakers", Menu(self._saved_menu))
-        yield Item("Nearby speakers", Menu(self._nearby_menu))
+        yield Item("My HomePods", Menu(self._saved_menu))
+        yield Item("Nearby HomePods", Menu(self._nearby_menu))
         yield Item(
-            "Play everywhere (all saved speakers)",
+            "Play everywhere (all HomePods)",
             lambda: self._run_bg(self._set_everywhere, True),
             enabled=len(self.config.speakers) > 1 and not self.everywhere_on(),
         )
@@ -385,7 +384,7 @@ class TrayApp:
     def _saved_menu(self):
         speakers = self.config.speakers
         if not speakers:
-            yield Item("(none saved – use Nearby speakers)", None, enabled=False)
+            yield Item("(none yet – pick one under Nearby HomePods)", None, enabled=False)
             return
         active = self.config.active
         for identifier, info in sorted(speakers.items(), key=lambda kv: kv[1]["name"].lower()):
@@ -401,8 +400,7 @@ class TrayApp:
                     ),
                     Item(detail[:50] if detail else info.get("model", ""), None, enabled=False),
                     Menu.SEPARATOR,
-                    Item("Pair…", (lambda i: lambda: self._run_bg(self._pair, i))(identifier)),
-                    Item("Set password…", (lambda i: lambda: self._run_bg(self._set_password, i))(identifier)),
+                    Item("Re-pair…", (lambda i: lambda: self._run_bg(self._repair, i))(identifier)),
                     Item("Forget", (lambda i: lambda: self._run_bg(self._forget, i))(identifier)),
                 ),
             )
@@ -411,20 +409,21 @@ class TrayApp:
             yield Item(f"{len(active)} selected – click 'Play here' to add/remove", None, enabled=False)
 
     def _nearby_menu(self):
-        yield Item("Scan now" + (" (scanning…)" if self._busy else ""), lambda: self._run_bg(self._scan), enabled=not self._busy)
-        yield Item("Add by IP address…", lambda: self._run_bg(self._add_by_ip))
+        yield Item("Scanning…" if self._busy else "Scan again", lambda: self._run_bg(self._scan), enabled=not self._busy)
         unsaved = [s for s in self.nearby if s.identifier not in self.config.speakers]
         if unsaved:
             yield Menu.SEPARATOR
             for sp in unsaved:
-                tag = " (HomePod)" if sp.is_homepod else f" ({sp.model})"
                 yield Item(
-                    f"Save {sp.name}{tag}",
-                    (lambda s: lambda: self._run_bg(self._save_nearby, s))(sp),
+                    f"Connect {sp.name} ({sp.model})",
+                    (lambda s: lambda: self._run_bg(self._connect_nearby, s))(sp),
                 )
         elif self.nearby:
             yield Menu.SEPARATOR
-            yield Item("All nearby speakers already saved", None, enabled=False)
+            yield Item("All nearby HomePods are already set up", None, enabled=False)
+        else:
+            yield Menu.SEPARATOR
+            yield Item("No HomePods found yet", None, enabled=False)
 
     def _volume_menu(self):
         current = int(self.config.get("volume"))

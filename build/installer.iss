@@ -2,7 +2,7 @@
 ; Build with: ISCC.exe build\installer.iss  (after PyInstaller has produced dist\HomePodTray.exe)
 
 #define AppName "HomePodTray"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define AppExe "HomePodTray.exe"
 #define AppPublisher "HomePodTray"
 

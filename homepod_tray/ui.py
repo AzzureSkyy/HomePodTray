@@ -495,6 +495,7 @@ class Panel:
 
     def _show(self) -> None:
         self._ensure()
+        self.app._scan_if_stale()
         self._build()
         self.win.update_idletasks()
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
@@ -546,13 +547,14 @@ class Panel:
         # speakers
         sp_head = tk.Frame(body, bg=BG)
         sp_head.pack(fill="x", pady=(0, p(4)))
-        _label(sp_head, ui, "SPEAKERS", 11, color=SUB, weight="bold").pack(side="left")
+        _label(sp_head, ui, "MY HOMEPODS", 11, color=SUB, weight="bold").pack(side="left")
         speakers = app.config.speakers
         if len(speakers) > 1:
             Toggle(sp_head, ui, app.everywhere_on(), lambda v: self._bg(app._set_everywhere, v)).pack(side="right")
             _label(sp_head, ui, "Everywhere", 11, color=SUB).pack(side="right", padx=(0, p(8)))
         if not speakers:
-            _label(body, ui, "No saved speakers yet.", 13, color=SUB).pack(anchor="w", pady=(p(4), p(8)))
+            hint = "Looking for HomePods…" if app._busy else "No HomePods yet – pick one below."
+            _label(body, ui, hint, 13, color=SUB).pack(anchor="w", pady=(p(4), p(8)))
         for identifier, info in sorted(speakers.items(), key=lambda kv: kv[1]["name"].lower()):
             self._speaker_row(body, identifier, info)
 
@@ -561,11 +563,12 @@ class Panel:
             _label(body, ui, "NEARBY", 11, color=SUB, weight="bold").pack(anchor="w", pady=(p(8), p(4)))
             for sp in nearby:
                 self._nearby_row(body, sp)
+        elif speakers and not app._busy:
+            _label(body, ui, "No other HomePods nearby.", 11, color=SUB).pack(anchor="w", pady=(p(6), 0))
 
         actions = tk.Frame(body, bg=BG)
         actions.pack(fill="x", pady=(p(6), 0))
-        Button(actions, ui, "Scanning…" if app._busy else "Scan for speakers", lambda: self._bg(app._scan), kind="primary").pack(side="left")
-        Button(actions, ui, "Add by IP…", lambda: self._bg(app._add_by_ip)).pack(side="left", padx=(p(8), 0))
+        Button(actions, ui, "Scanning…" if app._busy else "Scan again", lambda: self._bg(app._scan), kind="primary").pack(side="left")
 
         _separator(body, ui).pack(fill="x", pady=(p(12), p(8)))
 
@@ -661,8 +664,8 @@ class Panel:
         col = tk.Frame(row, bg=CARD)
         col.pack(side="left", fill="x", expand=True)
         _label(col, ui, sp.name, 13, weight="bold").pack(anchor="w")
-        _label(col, ui, ("HomePod · " if sp.is_homepod else "") + sp.model, 11, color=SUB).pack(anchor="w")
-        Button(row, ui, "Save", lambda s=sp: self._bg(app._save_nearby, s), kind="primary").pack(side="right")
+        _label(col, ui, sp.model, 11, color=SUB).pack(anchor="w")
+        Button(row, ui, "Connect", lambda s=sp: self._bg(app._connect_nearby, s), kind="primary").pack(side="right")
 
     def _popup(self, event, items) -> None:
         menu = tk.Menu(self.win, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground="white", relief="flat", bd=0, font=self.ui.font(12))
@@ -686,8 +689,7 @@ class Panel:
     def _speaker_menu(self, event, identifier: str, name: str) -> None:
         app = self.app
         self._popup(event, [
-            ("Pair…", lambda: self._bg(app._pair, identifier)),
-            ("Set password…", lambda: self._bg(app._set_password, identifier)),
+            ("Re-pair…", lambda: self._bg(app._repair, identifier)),
             (None, None),
             (f"Forget {name}", lambda: self._bg(app._forget, identifier)),
         ])

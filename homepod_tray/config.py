@@ -19,14 +19,18 @@ _LOGGER = logging.getLogger(__name__)
 INSTALLED_MARKER = ".installed"
 
 DEFAULTS: dict[str, Any] = {
-    # identifier -> {"name": str, "address": str, "model": str}
+    # identifier -> {"name": str, "model": str, ["volume": int]}  (no network addresses)
     "speakers": {},
     # identifiers currently selected as stream targets
     "active": [],
     "audio_device": None,  # loopback device name, None = system default
     "volume": 50,
     "autoconnect": False,
+    # Only list HomePods (like the iOS AirPlay sheet filtered to Apple speakers).
+    "homepod_only": True,
 }
+
+_SPEAKER_FIELDS = {"name", "model", "volume"}
 
 
 def app_dir() -> Path:
@@ -102,8 +106,20 @@ class Config:
                 loaded = json.load(fh)
             if isinstance(loaded, dict):
                 self._data.update({k: loaded[k] for k in DEFAULTS if k in loaded})
+            self._scrub_speakers()
         except (OSError, json.JSONDecodeError):
             _LOGGER.exception("Failed to read config %s", self.path)
+
+    def _scrub_speakers(self) -> None:
+        """Drop anything but name/model/volume (1.0 stored IP addresses)."""
+        speakers = self._data.get("speakers") or {}
+        dirty = False
+        for entry in speakers.values():
+            for key in [k for k in entry if k not in _SPEAKER_FIELDS]:
+                entry.pop(key)
+                dirty = True
+        if dirty:
+            self.save()
 
     def save(self) -> None:
         with self._lock:
@@ -129,10 +145,10 @@ class Config:
     def speakers(self) -> dict[str, dict[str, Any]]:
         return dict(self._data.get("speakers") or {})
 
-    def save_speaker(self, identifier: str, name: str, address: str, model: str) -> None:
+    def save_speaker(self, identifier: str, name: str, model: str) -> None:
         speakers = self._data.setdefault("speakers", {})
         entry = speakers.setdefault(identifier, {})
-        entry.update({"name": name, "address": address, "model": model})
+        entry.update({"name": name, "model": model})
         self.save()
 
     def set_speaker_volume(self, identifier: str, level: int) -> None:

@@ -1,5 +1,10 @@
 """AirPlay (pyatv) worker running its own asyncio loop on a background thread.
 
+Behaves like an iPhone picking a HomePod from the AirPlay sheet: discovery is
+mDNS-only and limited to HomePods, and the first connection to a speaker pairs
+automatically – the HomePod reads a 4-digit code aloud, the user types it in, and
+the credentials are stored so later connections are silent.
+
 Supports any number of simultaneous speaker sessions sharing one desktop capture.
 Each session reconnects independently with exponential backoff.
 """
@@ -8,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import socket
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -18,22 +22,32 @@ import pyatv
 from pyatv import exceptions as pyexc
 from pyatv.const import DeviceModel, PairingRequirement, Protocol
 from pyatv.interface import BaseConfig, MediaMetadata
-from pyatv.storage.file_storage import FileStorage
 
 from . import APP_NAME
 from .capture import LiveWavStream, LoopbackCapture, LoopbackDevice
+from .storage import ProtectedFileStorage
 
 _LOGGER = logging.getLogger(__name__)
 
 STREAM_PROTOCOLS = {Protocol.RAOP, Protocol.AirPlay}
 HOMEPOD_MODELS = {DeviceModel.HomePod, DeviceModel.HomePodMini}
 
+ACCESS_HELP = (
+    "Open the Home app, long-press the HomePod, choose Settings and set "
+    "'Allow Speaker & TV Access' to 'Everyone' or 'Anyone on the Same Network'."
+)
+
+
+class SetupAborted(Exception):
+    """Pairing / password entry was cancelled or is impossible – do not retry."""
+
 
 @dataclass(frozen=True)
 class Speaker:
+    """What the app keeps about a HomePod: its mDNS identity, name and model – never its IP."""
+
     identifier: str
     name: str
-    address: str
     model: str
     is_homepod: bool
     needs_pairing: bool
@@ -48,7 +62,6 @@ class Speaker:
         return Speaker(
             identifier=str(conf.identifier),
             name=conf.name,
-            address=str(conf.address),
             model=conf.device_info.model_str or model.name,
             is_homepod=model in HOMEPOD_MODELS or "homepod" in (conf.device_info.model_str or "").lower(),
             needs_pairing=any(
@@ -67,9 +80,8 @@ class State:
 
 
 class _Session:
-    def __init__(self, identifier: str, address: Optional[str], name: str) -> None:
+    def __init__(self, identifier: str, name: str) -> None:
         self.identifier = identifier
-        self.address = address
         self.name = name
         self.task: Optional[asyncio.Task] = None
         self.atv = None
@@ -77,9 +89,11 @@ class _Session:
         self.state = State.IDLE
         self.detail = ""
         self.stop_requested = False
+        self.auth_failures = 0
 
 
 StateCallback = Callable[[str, str, str], None]  # identifier, state, detail
+Prompt = Callable[[str], Optional[str]]  # prompt text -> user input (None = cancelled)
 
 
 class AirPlayWorker:
@@ -89,14 +103,20 @@ class AirPlayWorker:
         self,
         storage_path: str,
         on_state: StateCallback,
-        ask_pin: Callable[[str], Optional[str]],
+        ask_pin: Prompt,
+        ask_password: Prompt,
+        client_name: Optional[str] = None,
+        homepod_only: bool = True,
     ) -> None:
         self._storage_path = storage_path
         self._on_state = on_state
         self._ask_pin = ask_pin
+        self._ask_password = ask_password
+        self._client_name = (client_name or APP_NAME)[:32]
+        self._homepod_only = homepod_only
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run, name="airplay-loop", daemon=True)
-        self._storage: Optional[FileStorage] = None
+        self._storage: Optional[ProtectedFileStorage] = None
         self._ready = threading.Event()
 
         self._sessions: dict[str, _Session] = {}
@@ -114,7 +134,7 @@ class AirPlayWorker:
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
-        self._storage = FileStorage(self._storage_path, self.loop)
+        self._storage = ProtectedFileStorage(self._storage_path, self.loop)
         self.loop.run_until_complete(self._load_storage())
         self._ready.set()
         self.loop.run_forever()
@@ -145,15 +165,14 @@ class AirPlayWorker:
 
     # -- discovery ----------------------------------------------------------
 
-    def scan(self, timeout: int = 5, hosts: Optional[list[str]] = None) -> list[Speaker]:
-        return self._submit(self._scan(timeout, hosts)).result(timeout + 15)
+    def scan(self, timeout: int = 5) -> list[Speaker]:
+        return self._submit(self._scan(timeout)).result(timeout + 15)
 
-    async def _scan(self, timeout: int, hosts: Optional[list[str]]) -> list[Speaker]:
+    async def _scan(self, timeout: int) -> list[Speaker]:
         confs = await pyatv.scan(
             self.loop,
             timeout=timeout,
             protocol=STREAM_PROTOCOLS,
-            hosts=hosts,
             storage=self._storage,
         )
         found = []
@@ -161,100 +180,147 @@ class AirPlayWorker:
             if conf.get_service(Protocol.RAOP) is None:
                 continue
             speaker = Speaker.from_config(conf)
+            if self._homepod_only and not speaker.is_homepod:
+                continue
             self.speakers[speaker.identifier] = speaker
             found.append(speaker)
         found.sort(key=lambda s: (not s.is_homepod, s.name.lower()))
-        _LOGGER.info("Scan found %d speaker(s): %s", len(found), [s.name for s in found])
+        _LOGGER.info("Scan found %d HomePod(s): %s", len(found), [s.name for s in found])
         return found
 
-    async def _find_config(
-        self, identifier: str, address: Optional[str], timeout: int = 5
-    ) -> Optional[BaseConfig]:
-        # Unicast probe of the last known address is much faster than a full mDNS scan.
-        if address:
-            try:
-                confs = await pyatv.scan(
-                    self.loop, timeout=2, hosts=[address], storage=self._storage
-                )
-            except Exception:  # noqa: BLE001
-                confs = []
-            for conf in confs:
-                if conf.identifier == identifier or identifier in conf.all_identifiers:
-                    return conf
+    async def _find_config(self, identifier: str, timeout: int = 5) -> Optional[BaseConfig]:
+        # Like iOS: the speaker is re-discovered by its mDNS identity every time,
+        # so no network addresses ever need to be remembered.
         confs = await pyatv.scan(
             self.loop, timeout=timeout, identifier=identifier, storage=self._storage
         )
-        return confs[0] if confs else None
+        conf = confs[0] if confs else None
+        if conf is not None:
+            await self._apply_identity(conf)
+        return conf
+
+    async def _apply_identity(self, conf: BaseConfig) -> None:
+        """Present ourselves to the HomePod like an iPhone would.
+
+        pyatv already advertises an iPhone model / iOS version; only the friendly
+        name (shown by the HomePod and the Home app) defaults to 'pyatv'. The app
+        name is used rather than the PC's hostname so nothing about this machine
+        is disclosed.
+        """
+        settings = await self._storage.get_settings(conf)
+        if settings.info.name != self._client_name:
+            settings.info.name = self._client_name
+            conf.apply(settings)
+            await self._storage.save()
 
     # -- credentials --------------------------------------------------------
 
-    def set_password(
-        self, identifier: str, address: Optional[str], password: Optional[str]
-    ) -> bool:
-        return self._submit(self._set_password(identifier, address, password)).result(30)
+    @staticmethod
+    def _stream_services(conf: BaseConfig):
+        return [s for s in (conf.get_service(p) for p in (Protocol.AirPlay, Protocol.RAOP)) if s]
 
-    async def _set_password(
-        self, identifier: str, address: Optional[str], password: Optional[str]
-    ) -> bool:
-        conf = await self._find_config(identifier, address)
-        if conf is None:
-            return False
+    async def _clear_credentials(self, conf: BaseConfig) -> None:
         settings = await self._storage.get_settings(conf)
-        settings.protocols.raop.password = password or None
-        settings.protocols.airplay.password = password or None
+        for proto in (settings.protocols.airplay, settings.protocols.raop):
+            proto.credentials = None
+            proto.password = None
+        for service in self._stream_services(conf):
+            service.credentials = None
+            service.password = None
         await self._storage.save()
-        return True
 
-    def pair(self, identifier: str, address: Optional[str]) -> tuple[bool, str]:
-        return self._submit(self._pair(identifier, address)).result(300)
+    async def _ensure_access(self, conf: BaseConfig, on_progress: Callable[[str], None]) -> bool:
+        """Pair and/or collect the AirPlay password if the speaker demands it.
 
-    async def _pair(self, identifier: str, address: Optional[str]) -> tuple[bool, str]:
-        conf = await self._find_config(identifier, address)
-        if conf is None:
-            return False, "Speaker not found on the network."
-
-        paired_any = False
-        for protocol in (Protocol.AirPlay, Protocol.RAOP):
-            service = conf.get_service(protocol)
-            if service is None or service.pairing in (
-                PairingRequirement.NotNeeded,
-                PairingRequirement.Unsupported,
-            ):
-                continue
+        Mirrors what an iPhone does on first use: the HomePod reads a code aloud,
+        the user types it once and it is never asked again. Returns True when
+        something new was stored. Raises SetupAborted if the user cancels or the
+        HomePod refuses third-party access.
+        """
+        changed = False
+        for service in self._stream_services(conf):
             if service.pairing == PairingRequirement.Disabled:
-                return (
-                    False,
-                    f"{protocol.name} pairing is disabled on the speaker.\n\n"
-                    "For a HomePod open the Home app, pick the speaker, and set "
-                    "'Allow Speaker & TV Access' to 'Everyone' or "
-                    "'Anyone on the Same Network'.",
-                )
-            if service.credentials:
-                paired_any = True
+                raise SetupAborted(f"{conf.name} only allows people sharing its Home.\n\n{ACCESS_HELP}")
+            if service.pairing != PairingRequirement.Mandatory or service.credentials:
                 continue
 
-            pairing = await pyatv.pair(conf, protocol, self.loop, storage=self._storage)
+            on_progress(f"Pairing with {conf.name} – listen for the code…")
+            pairing = await pyatv.pair(conf, service.protocol, self.loop, storage=self._storage)
             try:
                 await pairing.begin()
                 if pairing.device_provides_pin:
                     pin = await self.loop.run_in_executor(
-                        None, self._ask_pin, f"Enter the PIN shown by {conf.name}"
+                        None,
+                        self._ask_pin,
+                        f"{conf.name} is reading a 4-digit code aloud.\nEnter it to finish pairing:",
                     )
-                    if not pin:
-                        return False, "Pairing cancelled."
-                    pairing.pin(pin)
+                    if not pin or not pin.strip():
+                        raise SetupAborted("Pairing cancelled.")
+                    pairing.pin(pin.strip())
                 else:
                     pairing.pin(1234)
                 await pairing.finish()
                 if not pairing.has_paired:
-                    return False, f"{protocol.name} pairing failed."
-                paired_any = True
+                    raise pyexc.PairingError(f"{conf.name} rejected the code.")
             finally:
                 await pairing.close()
+            changed = True
 
-        await self._storage.save()
-        self.speakers[identifier] = Speaker.from_config(conf)
-        return True, "Paired successfully." if paired_any else "Pairing was not required."
+        if any(s.requires_password and not s.password for s in self._stream_services(conf)):
+            on_progress(f"{conf.name} asks for its AirPlay password…")
+            password = await self.loop.run_in_executor(
+                None, self._ask_password, f"Enter the AirPlay password set for {conf.name} in the Home app:"
+            )
+            if password is None or not password:
+                raise SetupAborted("Password entry cancelled.")
+            settings = await self._storage.get_settings(conf)
+            settings.protocols.raop.password = password
+            settings.protocols.airplay.password = password
+            conf.apply(settings)
+            changed = True
+
+        if changed:
+            await self._storage.save()
+            self.speakers[str(conf.identifier)] = Speaker.from_config(conf)
+        return changed
+
+    def repair(self, identifier: str) -> tuple[bool, str]:
+        """Throw away stored credentials and run the first-time setup again."""
+        return self._submit(self._repair(identifier)).result(300)
+
+    async def _repair(self, identifier: str) -> tuple[bool, str]:
+        await self._stop_session(identifier)
+        conf = await self._find_config(identifier)
+        if conf is None:
+            return False, "HomePod not found on the network."
+        await self._clear_credentials(conf)
+        try:
+            changed = await self._ensure_access(conf, lambda _msg: None)
+        except SetupAborted as ex:
+            return False, str(ex)
+        except Exception as ex:  # noqa: BLE001
+            _LOGGER.exception("Re-pairing %s failed", conf.name)
+            return False, friendly_error(ex)
+        return True, "Paired – ready to play." if changed else f"{conf.name} does not need pairing."
+
+    def forget(self, identifier: str) -> None:
+        """Stop streaming and drop stored credentials for a speaker (works offline)."""
+        try:
+            self._submit(self._forget(identifier)).result(20)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Forget failed")
+
+    async def _forget(self, identifier: str) -> None:
+        await self._stop_session(identifier)
+        self.speakers.pop(identifier, None)
+        stale = [
+            s for s in self._storage.settings
+            if identifier in (s.protocols.airplay.identifier, s.protocols.raop.identifier)
+        ]
+        for settings in stale:
+            await self._storage.remove_settings(settings)
+        if stale:
+            await self._storage.save()
 
     # -- capture ------------------------------------------------------------
 
@@ -266,10 +332,10 @@ class AirPlayWorker:
             return
         self._audio_device = device
         # Restart live sessions so they pick up the new capture.
-        targets = [(s.identifier, s.address, s.name) for s in self._sessions.values()]
+        targets = [(s.identifier, s.name) for s in self._sessions.values()]
         await self._stop_all()
-        for identifier, address, name in targets:
-            await self._start_session(identifier, address, name)
+        for identifier, name in targets:
+            await self._start_session(identifier, name)
 
     def _ensure_capture(self) -> LoopbackCapture:
         if self._capture is None:
@@ -285,14 +351,14 @@ class AirPlayWorker:
 
     # -- sessions -----------------------------------------------------------
 
-    def start_session(self, identifier: str, address: Optional[str], name: str) -> None:
-        self._submit(self._start_session(identifier, address, name)).result(10)
+    def start_session(self, identifier: str, name: str) -> None:
+        self._submit(self._start_session(identifier, name)).result(10)
 
-    async def _start_session(self, identifier: str, address: Optional[str], name: str) -> None:
+    async def _start_session(self, identifier: str, name: str) -> None:
         existing = self._sessions.get(identifier)
         if existing is not None and existing.task and not existing.task.done():
             return
-        session = _Session(identifier, address, name)
+        session = _Session(identifier, name)
         self._sessions[identifier] = session
         session.task = self.loop.create_task(self._run_session(session))
 
@@ -300,14 +366,18 @@ class AirPlayWorker:
         backoff = 2
         try:
             while not session.stop_requested:
+                conf: Optional[BaseConfig] = None
                 try:
-                    self._set_state(session, State.CONNECTING, "Looking for speaker…")
-                    conf = await self._find_config(session.identifier, session.address)
+                    self._set_state(session, State.CONNECTING, "Looking for HomePod…")
+                    conf = await self._find_config(session.identifier)
                     if conf is None:
-                        raise ConnectionError("Speaker not found on the network")
+                        raise ConnectionError("HomePod not found on the network")
                     session.name = conf.name
-                    session.address = str(conf.address)
                     self.speakers[session.identifier] = Speaker.from_config(conf)
+
+                    await self._ensure_access(
+                        conf, lambda msg: self._set_state(session, State.CONNECTING, msg)
+                    )
 
                     self._set_state(session, State.CONNECTING, f"Connecting to {conf.name}…")
                     session.atv = await pyatv.connect(conf, self.loop, storage=self._storage)
@@ -315,13 +385,10 @@ class AirPlayWorker:
                     capture = self._ensure_capture()
                     session.sink = await self.loop.run_in_executor(None, capture.open_sink)
 
-                    metadata = MediaMetadata(
-                        title=f"{socket.gethostname()} desktop audio",
-                        artist=APP_NAME,
-                        album=capture.device.display_name,
-                    )
+                    metadata = MediaMetadata(title="Desktop audio", artist=APP_NAME)
                     self._set_state(session, State.STREAMING, conf.name)
                     backoff = 2
+                    session.auth_failures = 0
                     try:
                         await session.atv.audio.set_volume(self._volume_for(session.identifier))
                     except Exception:  # noqa: BLE001
@@ -332,11 +399,26 @@ class AirPlayWorker:
                     _LOGGER.info("[%s] stream ended, restarting", session.name)
                 except asyncio.CancelledError:
                     raise
+                except SetupAborted as ex:
+                    await self._teardown(session)
+                    session.stop_requested = True
+                    self._set_state(session, State.ERROR, str(ex))
+                    break
                 except Exception as ex:  # noqa: BLE001
                     if session.stop_requested:
                         break
                     _LOGGER.exception("[%s] streaming failed", session.name)
                     await self._teardown(session)
+                    if isinstance(ex, AUTH_ERRORS):
+                        session.auth_failures += 1
+                        if session.auth_failures <= 1 and conf is not None:
+                            # Stale credentials (e.g. HomePod was reset): pair again right away.
+                            await self._clear_credentials(conf)
+                            self._set_state(session, State.CONNECTING, "Credentials rejected – pairing again…")
+                            continue
+                        session.stop_requested = True
+                        self._set_state(session, State.ERROR, friendly_error(ex))
+                        break
                     self._set_state(
                         session, State.ERROR, f"{friendly_error(ex)} – retry in {backoff}s"
                     )
@@ -433,17 +515,29 @@ class AirPlayWorker:
         for session in list(self._sessions.values()):
             if session.atv is None or (identifier and session.identifier != identifier):
                 continue
-            try:
-                await session.atv.audio.set_volume(self._volume_for(session.identifier))
-            except Exception:  # noqa: BLE001
-                _LOGGER.warning("[%s] failed to set volume", session.name, exc_info=True)
+            for attempt in range(2):
+                try:
+                    await session.atv.audio.set_volume(self._volume_for(session.identifier))
+                    break
+                except Exception:  # noqa: BLE001
+                    if attempt == 0 and session.atv is not None:
+                        await asyncio.sleep(1.5)  # stream not yet in a state that accepts SET_PARAMETER
+                        continue
+                    _LOGGER.warning("[%s] failed to set volume", session.name, exc_info=True)
+
+
+AUTH_ERRORS = (
+    pyexc.AuthenticationError,
+    pyexc.InvalidCredentialsError,
+    pyexc.NoCredentialsError,
+)
 
 
 def friendly_error(ex: Exception) -> str:
-    if isinstance(ex, pyexc.AuthenticationError):
-        return "Authentication failed (check password / pairing)"
+    if isinstance(ex, AUTH_ERRORS):
+        return "HomePod rejected the pairing – use Re-pair… and enter the spoken code again"
     if isinstance(ex, pyexc.PairingError):
-        return "Pairing required"
+        return str(ex) or "Pairing failed"
     if isinstance(ex, pyexc.NotSupportedError):
         return "Speaker does not support streaming"
     if isinstance(ex, (ConnectionError, OSError, asyncio.TimeoutError, pyexc.ConnectionFailedError)):
